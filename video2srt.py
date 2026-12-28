@@ -364,6 +364,7 @@ def process_video(
     lang=None,
     translate=True,
     keep_wav=False,
+    vad_filter=False,
     progress=None,
     cancel=None,
     whisper_model=None,
@@ -411,13 +412,20 @@ def process_video(
         check_cancel()
 
         emit("transcribe", 0, "识别语音...")
-        segments, info = whisper.transcribe(
-            str(wav),
+        transcribe_kw = dict(
             language=lang,
             beam_size=5,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            vad_filter=bool(vad_filter),
         )
+        if vad_filter:
+            transcribe_kw["vad_parameters"] = {
+                "threshold": 0.3,
+                "min_silence_duration_ms": 300,
+                "speech_pad_ms": 400,
+            }
+        segments, info = whisper.transcribe(str(wav), **transcribe_kw)
         src_lang = info.language
         duration = info.duration or _probe_duration(video) or 0.0
         emit("transcribe", 0, f"检测语言: {src_lang} (置信度 {info.language_probability:.2f})",
@@ -429,7 +437,9 @@ def process_video(
             check_cancel()
             text = seg.text.strip()
             pct = (seg.end / duration * 100) if duration > 0 else 0
-            if text:
+            # 无 VAD 时 Whisper 会在纯静音/背景音 30 秒窗里吐出高 no_speech_prob 的幻觉句，按置信度过滤
+            no_sp = getattr(seg, "no_speech_prob", 0.0) or 0.0
+            if text and not (not vad_filter and no_sp >= 0.72 and (seg.end - seg.start) >= 10.0):
                 items.append((seg.start, seg.end, text))
                 lines.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text})
                 emit("transcribe", min(99.9, pct), f"[{fmt_ts(seg.start)}] {text}",
@@ -485,6 +495,7 @@ def main():
     ap.add_argument("--keep-wav", action="store_true", help="保留抽出的 wav 音频")
     ap.add_argument("--no-recursive", action="store_true", help="输入为文件夹时，不遍历子文件夹")
     ap.add_argument("--skip-existing", action="store_true", help="已有同名 .srt 时跳过")
+    ap.add_argument("--vad", action="store_true", help="启用 Silero VAD 静音裁剪（轻声/背景音场景可能漏句，默认关闭）")
     args = ap.parse_args()
 
     def on_progress(ev):
@@ -521,6 +532,7 @@ def main():
                     lang=args.lang,
                     translate=not args.no_translate,
                     keep_wav=args.keep_wav,
+                    vad_filter=args.vad,
                     progress=on_progress,
                     whisper_model=whisper,
                 )
@@ -543,6 +555,7 @@ def main():
             lang=args.lang,
             translate=not args.no_translate,
             keep_wav=args.keep_wav,
+            vad_filter=args.vad,
             progress=on_progress,
         )
     except RuntimeError as e:

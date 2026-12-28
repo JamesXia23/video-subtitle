@@ -8,11 +8,13 @@
 也可以被 webui.py 导入，通过 process_video() 调用并接收进度回调。
 """
 import argparse
+import concurrent.futures as cf
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
 
 
@@ -271,28 +273,77 @@ def make_translator(model=None, base_url=None, api_key=None):
         arr = json.loads(resp.choices[0].message.content)["translations"]
         if len(arr) != len(batch):
             raise ValueError(f"条数不匹配: {len(arr)} != {len(batch)}")
-        return arr
+        return [str(x).strip() for x in arr]
+
+    def translate_one_chunk(batch, cancel):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        try:
+            return translate_batch(batch)
+        except Exception as e:
+            print(f"[warn] 批量翻译失败，拆分重试 ({len(batch)}条): {e}", file=sys.stderr)
+            # 先折半拆分，避免一条异常句子把整批 50 条都退成 50 次单条请求
+            if len(batch) > 8:
+                mid = len(batch) // 2
+                return translate_one_chunk(batch[:mid], cancel) + translate_one_chunk(batch[mid:], cancel)
+            out = []
+            for t in batch:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                try:
+                    out.extend(translate_batch([t]))
+                except Exception as e2:
+                    print(f"[warn] 单条翻译失败，保留原文: {e2}", file=sys.stderr)
+                    out.append(t)
+            return out
 
     def translate(texts, on_pct=None, cancel=None):
-        out, B = [], 20
-        for i in range(0, len(texts), B):
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            batch = texts[i:i + B]
-            try:
-                out.extend(translate_batch(batch))
-            except Exception as e:  # 整批失败就逐条重试
-                print(f"[warn] 批量翻译失败，逐条重试: {e}", file=sys.stderr)
-                for t in batch:
-                    try:
-                        out.extend(translate_batch([t]))
-                    except Exception as e2:
-                        print(f"[warn] 单条翻译失败，保留原文: {e2}", file=sys.stderr)
-                        out.append(t)
-            if on_pct:
-                on_pct(min(100.0, (i + B) / max(1, len(texts)) * 100))
-            print(f"翻译进度 {min(i + B, len(texts))}/{len(texts)}", file=sys.stderr)
-        return out
+        if not texts:
+            return []
+        # 1) 去重：大量重复短句只翻一次，顺序映射回去
+        uniq_texts = []
+        idx_map = {}
+        for t in texts:
+            if t not in idx_map:
+                idx_map[t] = len(uniq_texts)
+                uniq_texts.append(t)
+
+        batch_size = max(1, int(os.getenv("TRANS_BATCH_SIZE", "50")))
+        workers = max(1, int(os.getenv("TRANS_CONCURRENCY", "5")))
+        chunks = [uniq_texts[i:i + batch_size] for i in range(0, len(uniq_texts), batch_size)]
+        results = [None] * len(chunks)
+        total_uniq = len(uniq_texts)
+        done_uniq = 0
+
+        if len(chunks) == 1 or workers == 1:
+            for ci, ch in enumerate(chunks):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                results[ci] = translate_one_chunk(ch, cancel)
+                done_uniq += len(ch)
+                if on_pct:
+                    on_pct(min(100.0, done_uniq / max(1, total_uniq) * 100))
+                print(f"翻译进度 {done_uniq}/{total_uniq} (原 {len(texts)} 条)", file=sys.stderr)
+        else:
+            with cf.ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as ex:
+                fut_to_idx = {
+                    ex.submit(translate_one_chunk, ch, cancel): (ci, len(ch))
+                    for ci, ch in enumerate(chunks)
+                }
+                for fut in cf.as_completed(fut_to_idx):
+                    ci, cnt = fut_to_idx[fut]
+                    if cancel is not None and cancel.is_set():
+                        for f2 in fut_to_idx:
+                            f2.cancel()
+                        raise Cancelled()
+                    results[ci] = fut.result()
+                    done_uniq += cnt
+                    if on_pct:
+                        on_pct(min(100.0, done_uniq / max(1, total_uniq) * 100))
+                    print(f"翻译进度 {done_uniq}/{total_uniq} (原 {len(texts)} 条)", file=sys.stderr)
+
+        flat_uniq = [x for part in results for x in part]
+        return [flat_uniq[idx_map[t]] for t in texts]
 
     return translate
 
@@ -355,6 +406,74 @@ def load_whisper_model(model="large-v3", device="auto", compute_type=None, progr
     return whisper
 
 
+def _wav_duration(wav: Path) -> float:
+    try:
+        with wave.open(str(wav), "rb") as wf:
+            return wf.getnframes() / float(wf.getframerate())
+    except Exception:
+        return 0.0
+
+
+def _transcribe_audio(whisper, wav: Path, video: Path, lang=None, vad_filter=False):
+    """封装 Whisper 推理：CUDA 下用 BatchedInferencePipeline 并行吃满显存，提速约 3 倍。"""
+    batch_size = int(os.getenv("WHISPER_BATCH_SIZE", "16"))
+    use_batched = batch_size > 1 and getattr(whisper.model, "device", "cpu") == "cuda"
+    if use_batched:
+        try:
+            from faster_whisper import BatchedInferencePipeline
+
+            dur = _wav_duration(wav) or _probe_duration(video) or 0.0
+            kw = dict(
+                language=lang,
+                beam_size=5,
+                batch_size=batch_size,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                without_timestamps=False,
+                language_detection_segments=10,
+                language_detection_threshold=0.7,
+            )
+            if vad_filter:
+                kw["vad_filter"] = True
+                kw["vad_parameters"] = {
+                    "threshold": 0.3,
+                    "min_silence_duration_ms": 300,
+                    "speech_pad_ms": 400,
+                }
+            elif dur > 0:
+                # 无 VAD 时按 30 秒窗切分，交给 BatchedInferencePipeline 并发推理，避免漏句又吃满 GPU
+                n = int((dur + 29.999) // 30)
+                kw["vad_filter"] = False
+                kw["clip_timestamps"] = [
+                    {"start": i * 30.0, "end": min(dur, (i + 1) * 30.0)}
+                    for i in range(max(1, n))
+                ]
+            else:
+                use_batched = False
+            if use_batched:
+                pipeline = BatchedInferencePipeline(model=whisper)
+                return pipeline.transcribe(str(wav), **kw)
+        except Exception as e:
+            print(f"[warn] Batched 推理初始化失败，回退普通推理: {e}", file=sys.stderr)
+
+    kw = dict(
+        language=lang,
+        beam_size=5,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.6,
+        vad_filter=bool(vad_filter),
+        language_detection_segments=10,
+        language_detection_threshold=0.7,
+    )
+    if vad_filter:
+        kw["vad_parameters"] = {
+            "threshold": 0.3,
+            "min_silence_duration_ms": 300,
+            "speech_pad_ms": 400,
+        }
+    return whisper.transcribe(str(wav), **kw)
+
+
 def process_video(
     video,
     outdir=None,
@@ -412,22 +531,9 @@ def process_video(
         check_cancel()
 
         emit("transcribe", 0, "识别语音...")
-        transcribe_kw = dict(
-            language=lang,
-            beam_size=5,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.6,
-            vad_filter=bool(vad_filter),
-        )
-        if vad_filter:
-            transcribe_kw["vad_parameters"] = {
-                "threshold": 0.3,
-                "min_silence_duration_ms": 300,
-                "speech_pad_ms": 400,
-            }
-        segments, info = whisper.transcribe(str(wav), **transcribe_kw)
+        segments, info = _transcribe_audio(whisper, wav, video, lang=lang, vad_filter=vad_filter)
         src_lang = info.language
-        duration = info.duration or _probe_duration(video) or 0.0
+        duration = info.duration or _wav_duration(wav) or _probe_duration(video) or 0.0
         emit("transcribe", 0, f"检测语言: {src_lang} (置信度 {info.language_probability:.2f})",
              lang=src_lang)
 

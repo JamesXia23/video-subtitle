@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""video2srt.py — 视频音轨识别生成字幕，非中文时额外生成中文字幕。
+
+命令行用法:
+    python video2srt.py "D:\\videos\\movie.mkv"
+    python video2srt.py movie.mkv --model medium --no-translate
+
+也可以被 webui.py 导入，通过 process_video() 调用并接收进度回调。
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv",
+    ".webm", ".m4v", ".ts", ".mpg", ".mpeg", ".rmvb",
+}
+
+
+class Cancelled(Exception):
+    """用户取消了任务。"""
+
+
+def find_videos(folder, recursive=True):
+    """遍历文件夹返回所有视频路径（按路径排序），跳过隐藏目录。"""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise RuntimeError(f"不是有效文件夹: {root}")
+    out = []
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith((".", "$")))
+            for fn in sorted(filenames, key=str.lower):
+                p = Path(dirpath) / fn
+                if p.suffix.lower() in VIDEO_EXTS:
+                    out.append(p)
+    else:
+        for entry in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+            if entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
+                out.append(entry)
+    return out
+
+
+def has_existing_srt(video: Path, outdir: Path = None) -> bool:
+    """检查视频是否已生成过同名 .srt（安全处理文件名里的 [] 等特殊字符）。"""
+    d = outdir or video.parent
+    if not d.is_dir():
+        return False
+    prefix = video.stem + "."
+    exact = video.stem + ".srt"
+    try:
+        for entry in d.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name == exact or (name.startswith(prefix) and entry.suffix.lower() == ".srt"):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def fmt_ts(sec: float) -> str:
+    ms = int(round(sec * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_srt(path: Path, items):
+    with open(path, "w", encoding="utf-8") as f:
+        for i, (start, end, text) in enumerate(items, 1):
+            f.write(f"{i}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{text.strip()}\n\n")
+
+
+def _probe_duration(video: Path) -> float:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(video)],
+            capture_output=True, text=True,
+        )
+        return float(r.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def extract_audio(video: Path, wav: Path, on_pct=None):
+    """ffmpeg 抽 16k 单声道 wav；on_pct(0-100) 报告进度。"""
+    dur = _probe_duration(video)
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error", "-nostdin", "-i", str(video),
+        "-vn", "-ac", "1", "-ar", "16000", "-f", "wav",
+        "-progress", "pipe:1", "-nostats", str(wav),
+    ]
+    err_file = Path(tempfile.gettempdir()) / f"v2s_ffmpeg_{os.getpid()}_{wav.stat().st_ino if wav.exists() else 0}.log"
+    with open(err_file, "w", encoding="utf-8", errors="replace") as ef:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=ef,
+                             text=True, encoding="utf-8", errors="replace")
+        for line in p.stdout:
+            line = line.strip()
+            if line.startswith("out_time_us=") and dur > 0:
+                try:
+                    t = int(line.split("=", 1)[1]) / 1e6
+                    if on_pct:
+                        on_pct(max(0.0, min(99.9, t / dur * 100)))
+                except ValueError:
+                    pass
+        p.wait()
+    if p.returncode != 0:
+        detail = err_file.read_text(encoding="utf-8", errors="replace")[-500:]
+        try:
+            err_file.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"ffmpeg 抽音频失败: {detail.strip()}")
+    try:
+        err_file.unlink()
+    except OSError:
+        pass
+    if on_pct:
+        on_pct(100.0)
+
+
+MODEL_REPOS = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large-v2": "Systran/faster-whisper-large-v2",
+    "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
+}
+MODEL_FILES = ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.json"]
+# 国内默认走 hf-mirror；想用官方源设环境变量 HF_ENDPOINT=https://huggingface.co
+DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
+
+
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+
+
+def _ensure_model(model_name, on_pct=None, cancel=None):
+    """返回可传给 WhisperModel 的模型路径。
+
+    优先用项目下 models/<名字>/ 的本地目录（curl 下载好的），没有再走 hf_hub_download。
+    """
+    local = MODEL_DIR / model_name
+    if (local / "model.bin").exists():
+        if on_pct:
+            on_pct(100)
+        return str(local)
+    repo = MODEL_REPOS.get(model_name)
+    if not repo:
+        return model_name  # 也允许传本地目录或 HF repo id
+    if os.getenv("HF_ENDPOINT") is None:
+        os.environ["HF_ENDPOINT"] = DEFAULT_HF_ENDPOINT
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")  # xet 分块下载器在本机会卡住，走普通下载
+    try:
+        from huggingface_hub import hf_hub_download, snapshot_download
+    except ImportError:
+        return model_name
+
+    from tqdm.auto import tqdm as _tqdm
+
+    last = {"pct": -1}
+
+    def tick(p):
+        if on_pct and p - last["pct"] >= 0.5:
+            last["pct"] = p
+            on_pct(p)
+
+    class _Prog(_tqdm):
+        """真的 tqdm，额外把进度换算成总下载百分比回调出去。"""
+        def __init__(self, *a, **k):
+            self._base = k.pop("_base", 0)
+            self._total_all = k.pop("_total_all", 1)
+            super().__init__(*a, **k)
+
+        def update(self, n=1):
+            r = super().update(n)
+            if self._total_all:
+                tick((self._base + self.n) / self._total_all * 100)
+            return r
+
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(repo, files_metadata=True)
+        sizes = {s.rfilename: (s.size or 0) for s in (info.siblings or [])}
+        total = sum(sizes.get(f, 0) for f in MODEL_FILES) or 1
+        done = 0
+        path = None
+        for f in MODEL_FILES:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            fs = sizes.get(f, 0)
+            if not fs:
+                continue
+            base = done
+
+            def _mk(*a, **k):
+                k["_base"] = base
+                k["_total_all"] = total
+                return _Prog(*a, **k)
+
+            path = hf_hub_download(repo_id=repo, filename=f, tqdm_class=_mk)
+            done += fs
+        if path:
+            return str(Path(path).parent)
+    except Cancelled:
+        raise
+    except Exception as e:
+        print(f"[warn] 分文件下载失败，退回 snapshot_download: {e}", file=sys.stderr)
+
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    d = snapshot_download(repo_id=repo)
+    if on_pct:
+        on_pct(100)
+    return d
+
+
+def _load_api_key() -> str:
+    """按优先级取翻译 API key：环境变量 -> 脚本目录下的 .deepseek.key 文件。"""
+    for name in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
+        v = os.getenv(name)
+        if v and v.strip():
+            return v.strip()
+    key_file = Path(__file__).resolve().parent / ".deepseek.key"
+    if key_file.exists():
+        return key_file.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def make_translator(model=None, base_url=None, api_key=None):
+    from openai import OpenAI
+
+    api_key = api_key or _load_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "翻译需要 DeepSeek API key：先运行 set_key.cmd 保存到 .deepseek.key，"
+            "或设置环境变量 DEEPSEEK_API_KEY；不翻译可以取消勾选“翻译成中文”。"
+        )
+    # 默认走 DeepSeek（改回其他 OpenAI 兼容服务时设 OPENAI_BASE_URL / TRANS_MODEL 即可）
+    base_url = base_url or os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com"
+    model = model or os.getenv("TRANS_MODEL") or "deepseek-chat"
+
+    client = OpenAI(api_key=api_key, base_url=base_url, timeout=120)
+    system = (
+        "你是专业字幕翻译。把用户给出的 JSON 数组中每条字幕逐条翻译成自然、口语化的简体中文。"
+        "必须保持条数和顺序完全一致，不要合并、拆分或增删条目，不要加解释。"
+        '只返回 JSON 对象：{"translations": ["...", ...]}'
+    )
+
+    def translate_batch(batch):
+        resp = client.chat.completions.create(
+            model=model,
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(batch, ensure_ascii=False)},
+            ],
+        )
+        arr = json.loads(resp.choices[0].message.content)["translations"]
+        if len(arr) != len(batch):
+            raise ValueError(f"条数不匹配: {len(arr)} != {len(batch)}")
+        return arr
+
+    def translate(texts, on_pct=None, cancel=None):
+        out, B = [], 20
+        for i in range(0, len(texts), B):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            batch = texts[i:i + B]
+            try:
+                out.extend(translate_batch(batch))
+            except Exception as e:  # 整批失败就逐条重试
+                print(f"[warn] 批量翻译失败，逐条重试: {e}", file=sys.stderr)
+                for t in batch:
+                    try:
+                        out.extend(translate_batch([t]))
+                    except Exception as e2:
+                        print(f"[warn] 单条翻译失败，保留原文: {e2}", file=sys.stderr)
+                        out.append(t)
+            if on_pct:
+                on_pct(min(100.0, (i + B) / max(1, len(texts)) * 100))
+            print(f"翻译进度 {min(i + B, len(texts))}/{len(texts)}", file=sys.stderr)
+        return out
+
+    return translate
+
+
+def _setup_cuda_dlls():
+    """Windows: 把 pip 装的 nvidia-* 运行时 DLL 目录加入搜索路径。"""
+    if os.name != "nt":
+        return
+    try:
+        import site
+
+        for sp in site.getsitepackages():
+            root = Path(sp) / "nvidia"
+            if not root.is_dir():
+                continue
+            for bin_dir in root.glob("*/bin"):
+                s = str(bin_dir)
+                if s not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = s + os.pathsep + os.environ.get("PATH", "")
+                os.add_dll_directory(s)
+    except Exception as e:
+        print(f"[warn] 加载 CUDA DLL 目录失败: {e}", file=sys.stderr)
+
+
+def _has_cuda() -> bool:
+    _setup_cuda_dlls()
+    try:
+        import ctranslate2
+
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
+def load_whisper_model(model="large-v3", device="auto", compute_type=None, progress=None, cancel=None):
+    """准备并加载 WhisperModel，可在批量处理多个视频时复用同一个实例。"""
+    from faster_whisper import WhisperModel
+
+    def emit(pct, msg):
+        if progress:
+            progress({"phase": "model", "pct": round(float(pct), 1), "msg": msg})
+
+    device = device or "auto"
+    if device == "auto":
+        device = "cuda" if _has_cuda() else "cpu"
+    if device == "cuda":
+        _setup_cuda_dlls()
+    ctype = compute_type or ("float16" if device == "cuda" else "int8")
+    emit(0, f"准备模型 {model}...")
+    local_model = _ensure_model(
+        model,
+        on_pct=lambda p: emit(p, f"下载模型 {model}... {p:.0f}%"),
+        cancel=cancel,
+    )
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    emit(100, f"加载模型 {model} ({device}/{ctype})...")
+    whisper = WhisperModel(local_model, device=device, compute_type=ctype)
+    emit(100, "模型已加载")
+    return whisper
+
+
+def process_video(
+    video,
+    outdir=None,
+    model="large-v3",
+    device="auto",
+    compute_type=None,
+    lang=None,
+    translate=True,
+    keep_wav=False,
+    progress=None,
+    cancel=None,
+    whisper_model=None,
+):
+    """识别视频音轨生成字幕；非中文且 translate=True 时再生成 .zh.srt。
+
+    whisper_model: 已加载的 WhisperModel，批量模式传入可避免每个视频反复加载显存。
+    progress(event: dict) 回调，event 字段:
+      phase: extract | model | transcribe | translate | done
+      pct:   当前阶段 0-100
+      msg:   给人看的一句话
+      lang / text / lines / files 等附加信息
+    cancel: threading.Event，置位后在下一个检查点抛出 Cancelled。
+    返回 {"lang": 语言, "files": [生成的 srt 路径...]}。
+    """
+    video = Path(video).expanduser().resolve()
+    if not video.exists():
+        raise RuntimeError(f"找不到文件: {video}")
+    outdir = Path(outdir).expanduser().resolve() if outdir else video.parent
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    def emit(phase, pct, msg, **extra):
+        if progress:
+            progress({"phase": phase, "pct": round(float(pct), 1), "msg": msg, **extra})
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+
+    files = []
+    with tempfile.TemporaryDirectory() as td:
+        wav = Path(td) / "audio.wav"
+        emit("extract", 0, "抽取音轨...")
+        extract_audio(video, wav, on_pct=lambda p: emit("extract", p, "抽取音轨..."))
+        check_cancel()
+
+        if whisper_model is not None:
+            whisper = whisper_model
+            emit("model", 100, "复用已加载模型")
+        else:
+            whisper = load_whisper_model(
+                model=model, device=device, compute_type=compute_type,
+                progress=progress, cancel=cancel,
+            )
+        check_cancel()
+
+        emit("transcribe", 0, "识别语音...")
+        segments, info = whisper.transcribe(
+            str(wav),
+            language=lang,
+            beam_size=5,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+        )
+        src_lang = info.language
+        duration = info.duration or _probe_duration(video) or 0.0
+        emit("transcribe", 0, f"检测语言: {src_lang} (置信度 {info.language_probability:.2f})",
+             lang=src_lang)
+
+        items = []
+        lines = []
+        for seg in segments:
+            check_cancel()
+            text = seg.text.strip()
+            pct = (seg.end / duration * 100) if duration > 0 else 0
+            if text:
+                items.append((seg.start, seg.end, text))
+                lines.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text})
+                emit("transcribe", min(99.9, pct), f"[{fmt_ts(seg.start)}] {text}",
+                     lines=lines, lang=src_lang)
+            else:
+                emit("transcribe", min(99.9, pct), "", lang=src_lang)
+        emit("transcribe", 100, f"识别完成，共 {len(items)} 条字幕", lines=lines, lang=src_lang)
+
+        src_srt = outdir / f"{video.stem}.{src_lang}.srt"
+        write_srt(src_srt, items)
+        files.append(str(src_srt))
+        emit("done", 0, f"已生成: {src_srt.name}", files=files, lang=src_lang)
+
+        if not src_lang.startswith("zh") and translate and items:
+            emit("translate", 0, "翻译成中文...", lines=lines, lang=src_lang)
+            translate_fn = make_translator()
+            zh = translate_fn(
+                [t for _, _, t in items],
+                on_pct=lambda p: emit("translate", p, "翻译成中文...", lang=src_lang),
+                cancel=cancel,
+            )
+            check_cancel()
+            zh_items = [(s, e, z) for (s, e, _), z in zip(items, zh)]
+            zh_srt = outdir / f"{video.stem}.zh.srt"
+            write_srt(zh_srt, zh_items)
+            files.append(str(zh_srt))
+            emit("done", 100, f"已生成: {zh_srt.name}", files=files, lang=src_lang,
+                 zh_lines=[{"start": round(s, 2), "end": round(e, 2), "text": z}
+                           for s, e, z in zh_items])
+        elif src_lang.startswith("zh"):
+            emit("done", 100, "原文已是中文，跳过翻译", files=files, lang=src_lang)
+        else:
+            emit("done", 100, "已跳过翻译", files=files, lang=src_lang)
+
+        if keep_wav:
+            import shutil
+
+            kept = outdir / (video.stem + ".wav")
+            shutil.copyfile(wav, kept)
+
+    return {"lang": src_lang, "files": files}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="视频音轨识别生成字幕（支持单文件或整个文件夹，非中文自动翻译一份中文）")
+    ap.add_argument("input", help="视频文件或包含视频的文件夹")
+    ap.add_argument("-o", "--outdir", default=None, help="字幕输出目录，默认与各视频同目录")
+    ap.add_argument("--model", default="large-v3", help="whisper 模型: tiny/base/small/medium/large-v3")
+    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    ap.add_argument("--compute-type", default=None, help="cpu 默认 int8，cuda 默认 float16")
+    ap.add_argument("--lang", default=None, help="强制语言（如 en/ja/zh），默认自动检测")
+    ap.add_argument("--no-translate", action="store_true", help="即使不是中文也不翻译")
+    ap.add_argument("--keep-wav", action="store_true", help="保留抽出的 wav 音频")
+    ap.add_argument("--no-recursive", action="store_true", help="输入为文件夹时，不遍历子文件夹")
+    ap.add_argument("--skip-existing", action="store_true", help="已有同名 .srt 时跳过")
+    args = ap.parse_args()
+
+    def on_progress(ev):
+        msg = ev.get("msg")
+        if msg:
+            print(f"[{ev['phase']} {ev['pct']:.0f}%] {msg}" if ev["phase"] != "transcribe"
+                  else msg, file=sys.stderr)
+
+    target = Path(args.input).expanduser().resolve()
+    if target.is_dir():
+        videos = find_videos(target, recursive=not args.no_recursive)
+        if not videos:
+            sys.exit(f"文件夹里没有找到视频: {target}")
+        print(f"共找到 {len(videos)} 个视频，加载模型 {args.model}...", file=sys.stderr)
+        whisper = load_whisper_model(
+            model=args.model, device=args.device, compute_type=args.compute_type,
+            progress=on_progress,
+        )
+        ok = skipped = failed = 0
+        out_path = Path(args.outdir).expanduser().resolve() if args.outdir else None
+        for idx, v in enumerate(videos, 1):
+            print(f"\n=== [{idx}/{len(videos)}] {v.name} ===", file=sys.stderr)
+            if args.skip_existing and has_existing_srt(v, out_path):
+                print("已有字幕，跳过", file=sys.stderr)
+                skipped += 1
+                continue
+            try:
+                res = process_video(
+                    v,
+                    outdir=args.outdir,
+                    model=args.model,
+                    device=args.device,
+                    compute_type=args.compute_type,
+                    lang=args.lang,
+                    translate=not args.no_translate,
+                    keep_wav=args.keep_wav,
+                    progress=on_progress,
+                    whisper_model=whisper,
+                )
+                ok += 1
+                for f in res["files"]:
+                    print(f"已生成: {f}")
+            except Exception as e:
+                failed += 1
+                print(f"[error] {v.name} 处理失败: {e}", file=sys.stderr)
+        print(f"\n批量完成：成功 {ok}，跳过 {skipped}，失败 {failed}")
+        return
+
+    try:
+        res = process_video(
+            args.input,
+            outdir=args.outdir,
+            model=args.model,
+            device=args.device,
+            compute_type=args.compute_type,
+            lang=args.lang,
+            translate=not args.no_translate,
+            keep_wav=args.keep_wav,
+            progress=on_progress,
+        )
+    except RuntimeError as e:
+        sys.exit(str(e))
+    for f in res["files"]:
+        print(f"已生成: {f}")
+
+
+if __name__ == "__main__":
+    main()

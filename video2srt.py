@@ -11,9 +11,11 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -26,6 +28,34 @@ VIDEO_EXTS = {
 
 class Cancelled(Exception):
     """用户取消了任务。"""
+
+
+class TranslationFatalError(RuntimeError):
+    """翻译接口不可恢复的错误（如余额不足 402、API Key 无效 401）。"""
+
+
+_RE_REPEAT_CHAR = re.compile(r"(.)\1{3,}")
+_RE_REPEAT_PHRASE = re.compile(r"(.{2,30}?)\1{3,}")
+
+
+def sanitize_subtitle_text(text: str, max_len: int = 200) -> str:
+    """折叠 Whisper 幻觉产生的超长复读文本（如几百个连续重复字符或死循环短语），防止撑爆翻译 token。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    # 1) 单字符连续重复 >=4 次折叠成 3 次（保留省略号 ... 等正常表达）
+    s = _RE_REPEAT_CHAR.sub(r"\1\1\1", s)
+    # 2) 短语连续重复 >=4 次折叠成 2 次（循环跑最多 3 轮处理嵌套复读）
+    for _ in range(3):
+        ns = _RE_REPEAT_PHRASE.sub(r"\1\1", s)
+        if ns == s:
+            break
+        s = ns
+    # 3) 再次折叠可能因短语折叠合并出的连续单字符
+    s = _RE_REPEAT_CHAR.sub(r"\1\1\1", s)
+    if max_len and len(s) > max_len:
+        s = s[:max_len].rstrip() + "…"
+    return s
 
 
 def find_videos(folder, recursive=True):
@@ -260,50 +290,97 @@ def make_translator(model=None, base_url=None, api_key=None):
         '只返回 JSON 对象：{"translations": ["...", ...]}'
     )
 
-    def translate_batch(batch):
-        resp = client.chat.completions.create(
-            model=model,
-            temperature=0.2,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(batch, ensure_ascii=False)},
-            ],
-        )
-        arr = json.loads(resp.choices[0].message.content)["translations"]
-        if len(arr) != len(batch):
-            raise ValueError(f"条数不匹配: {len(arr)} != {len(batch)}")
-        return [str(x).strip() for x in arr]
+    def _is_fatal_api_err(exc) -> str:
+        status = getattr(exc, "status_code", None)
+        msg = str(exc)
+        low = msg.lower()
+        if status == 402 or "insufficient balance" in low or "402" in low and "balance" in low:
+            return f"DeepSeek 账户余额不足，请充值后重试 ({msg})"
+        if status in (401, 403) or "invalid_api_key" in low or "authentication" in low:
+            return f"DeepSeek API Key 无效或无权限，请检查 .deepseek.key ({msg})"
+        return ""
 
-    def translate_one_chunk(batch, cancel):
+    def _is_transient_api_err(exc) -> bool:
+        status = getattr(exc, "status_code", None)
+        if status in (429, 500, 502, 503, 504):
+            return True
+        name = type(exc).__name__
+        return name in ("RateLimitError", "APITimeoutError", "APIConnectionError", "InternalServerError")
+
+    def translate_batch(batch):
+        # 按当前批次字数动态限制输出上限，避免个别异常句触发模型无限复读烧满 8192 token
+        est_chars = sum(len(x) for x in batch)
+        max_tokens = min(4096, max(256, int(est_chars * 2.5 + len(batch) * 14 + 128)))
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    temperature=0.2,
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": json.dumps(batch, ensure_ascii=False)},
+                    ],
+                )
+                choice = resp.choices[0]
+                content = choice.message.content or ""
+                if choice.finish_reason == "length":
+                    raise ValueError(f"输出达到 max_tokens({max_tokens}) 上限被截断")
+                arr = json.loads(content)["translations"]
+                if len(arr) != len(batch):
+                    raise ValueError(f"条数不匹配: {len(arr)} != {len(batch)}")
+                return [str(x).strip() for x in arr]
+            except Exception as e:
+                fatal = _is_fatal_api_err(e)
+                if fatal:
+                    raise TranslationFatalError(fatal) from e
+                last_err = e
+                if _is_transient_api_err(e) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
+        raise last_err
+
+    def translate_one_chunk(batch, cancel, stats):
         if cancel is not None and cancel.is_set():
             raise Cancelled()
         try:
             return translate_batch(batch)
+        except (Cancelled, TranslationFatalError):
+            raise
         except Exception as e:
             print(f"[warn] 批量翻译失败，拆分重试 ({len(batch)}条): {e}", file=sys.stderr)
             # 先折半拆分，避免一条异常句子把整批 50 条都退成 50 次单条请求
             if len(batch) > 8:
                 mid = len(batch) // 2
-                return translate_one_chunk(batch[:mid], cancel) + translate_one_chunk(batch[mid:], cancel)
+                return (
+                    translate_one_chunk(batch[:mid], cancel, stats)
+                    + translate_one_chunk(batch[mid:], cancel, stats)
+                )
             out = []
             for t in batch:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
                 try:
                     out.extend(translate_batch([t]))
+                except (Cancelled, TranslationFatalError):
+                    raise
                 except Exception as e2:
                     print(f"[warn] 单条翻译失败，保留原文: {e2}", file=sys.stderr)
+                    stats["fallback"] += 1
                     out.append(t)
             return out
 
     def translate(texts, on_pct=None, cancel=None):
         if not texts:
             return []
-        # 1) 去重：大量重复短句只翻一次，顺序映射回去
+        # 1) 翻译前清洗并去重：折叠超长复读幻觉句，大量重复短句只翻一次
+        cleaned = [sanitize_subtitle_text(t) for t in texts]
         uniq_texts = []
         idx_map = {}
-        for t in texts:
+        for t in cleaned:
             if t not in idx_map:
                 idx_map[t] = len(uniq_texts)
                 uniq_texts.append(t)
@@ -314,12 +391,13 @@ def make_translator(model=None, base_url=None, api_key=None):
         results = [None] * len(chunks)
         total_uniq = len(uniq_texts)
         done_uniq = 0
+        stats = {"fallback": 0}
 
         if len(chunks) == 1 or workers == 1:
             for ci, ch in enumerate(chunks):
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
-                results[ci] = translate_one_chunk(ch, cancel)
+                results[ci] = translate_one_chunk(ch, cancel, stats)
                 done_uniq += len(ch)
                 if on_pct:
                     on_pct(min(100.0, done_uniq / max(1, total_uniq) * 100))
@@ -327,23 +405,32 @@ def make_translator(model=None, base_url=None, api_key=None):
         else:
             with cf.ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as ex:
                 fut_to_idx = {
-                    ex.submit(translate_one_chunk, ch, cancel): (ci, len(ch))
+                    ex.submit(translate_one_chunk, ch, cancel, stats): (ci, len(ch))
                     for ci, ch in enumerate(chunks)
                 }
-                for fut in cf.as_completed(fut_to_idx):
-                    ci, cnt = fut_to_idx[fut]
-                    if cancel is not None and cancel.is_set():
-                        for f2 in fut_to_idx:
-                            f2.cancel()
-                        raise Cancelled()
-                    results[ci] = fut.result()
-                    done_uniq += cnt
-                    if on_pct:
-                        on_pct(min(100.0, done_uniq / max(1, total_uniq) * 100))
-                    print(f"翻译进度 {done_uniq}/{total_uniq} (原 {len(texts)} 条)", file=sys.stderr)
+                try:
+                    for fut in cf.as_completed(fut_to_idx):
+                        ci, cnt = fut_to_idx[fut]
+                        if cancel is not None and cancel.is_set():
+                            raise Cancelled()
+                        results[ci] = fut.result()
+                        done_uniq += cnt
+                        if on_pct:
+                            on_pct(min(100.0, done_uniq / max(1, total_uniq) * 100))
+                        print(f"翻译进度 {done_uniq}/{total_uniq} (原 {len(texts)} 条)", file=sys.stderr)
+                except Exception:
+                    for f2 in fut_to_idx:
+                        f2.cancel()
+                    raise
+
+        # 熔断保护：避免大面积失败时默默写出全是原文的假 .zh.srt
+        if total_uniq >= 20 and stats["fallback"] / total_uniq > 0.3:
+            raise RuntimeError(
+                f"翻译失败比例过高 ({stats['fallback']}/{total_uniq})，已放弃写入中文字幕，请检查 DeepSeek 服务或余额"
+            )
 
         flat_uniq = [x for part in results for x in part]
-        return [flat_uniq[idx_map[t]] for t in texts]
+        return [flat_uniq[idx_map[t]] for t in cleaned]
 
     return translate
 
@@ -541,7 +628,7 @@ def process_video(
         lines = []
         for seg in segments:
             check_cancel()
-            text = seg.text.strip()
+            text = sanitize_subtitle_text(seg.text)
             pct = (seg.end / duration * 100) if duration > 0 else 0
             # 无 VAD 时 Whisper 会在纯静音/背景音 30 秒窗里吐出高 no_speech_prob 的幻觉句，按置信度过滤
             no_sp = getattr(seg, "no_speech_prob", 0.0) or 0.0
@@ -645,6 +732,10 @@ def main():
                 ok += 1
                 for f in res["files"]:
                     print(f"已生成: {f}")
+            except TranslationFatalError as e:
+                failed += 1
+                print(f"[fatal] {v.name} 翻译中止，停止后续批量任务: {e}", file=sys.stderr)
+                break
             except Exception as e:
                 failed += 1
                 print(f"[error] {v.name} 处理失败: {e}", file=sys.stderr)

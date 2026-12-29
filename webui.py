@@ -196,6 +196,14 @@ def _run_batch(folder, videos, opts):
                      done_count=done_count, ok_count=ok, skipped_count=skipped, failed_count=failed,
                      files=list(all_files), updated=time.time())
             return
+        except video2srt.TranslationFatalError as e:
+            failed += 1
+            done_count += 1
+            set_item(idx, status="error", msg=str(e))
+            _set_job(state="error", msg=f"批量已中止：{e}",
+                     done_count=done_count, ok_count=ok, skipped_count=skipped,
+                     failed_count=failed, files=list(all_files), updated=time.time())
+            return
         except Exception as e:
             failed += 1
             done_count += 1

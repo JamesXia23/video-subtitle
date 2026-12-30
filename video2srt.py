@@ -270,34 +270,151 @@ def _load_api_key() -> str:
     return ""
 
 
-def make_translator(model=None, base_url=None, api_key=None):
+TRANS_PROVIDERS = ("deepseek", "local")
+DEFAULT_LOCAL_URL = "http://127.0.0.1:1234/v1"
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"
+
+
+def load_settings() -> dict:
+    """读项目目录下的 settings.json（界面里填的本地模型地址等存在这儿）。"""
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(**kw) -> dict:
+    """把设置合并写回 settings.json。"""
+    data = load_settings()
+    data.update({k: v for k, v in kw.items() if v is not None})
+    SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def normalize_api_base(url: str) -> str:
+    """补全协议和结尾的 /v1，这样只填 192.168.1.10:1234 也能用。"""
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if not re.match(r"^https?://", u, re.I):
+        u = "http://" + u
+    if not re.search(r"/v\d+$", u, re.I):
+        u += "/v1"
+    return u
+
+
+def probe_local_service(base_url=None, model=None) -> dict:
+    """探测 OpenAI 兼容服务是否可用，顺便列出模型。"""
+    import urllib.request
+
+    url = normalize_api_base(base_url or os.getenv("LOCAL_TRANS_URL") or load_settings().get("local_url") or DEFAULT_LOCAL_URL)
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+    except Exception as e:
+        return {"ok": False, "url": url, "models": [], "model": "", "error": f"{type(e).__name__}: {e}"}
+    ids = [m.get("id") for m in data.get("data", []) if m.get("id")]
+    chat = [i for i in ids if not any(k in i.lower() for k in ("embed", "rerank", "whisper"))]
+    usable = chat or ids
+    if model and model in ids:
+        picked = model
+    else:
+        picked = ([i for i in usable if "qwen" in i.lower()] or usable or [""])[0]
+    return {"ok": True, "url": url, "models": usable, "model": picked, "error": ""}
+
+
+def _pick_local_model(base_url):
+    """向本地推理服务要一份模型列表，挑一个可用的对话模型。"""
+    return probe_local_service(base_url).get("model", "")
+
+
+def _extract_translations(content):
+    """从模型返回里取出 translations 数组，容忍多余文字或 ``` 代码块包裹。"""
+    txt = (content or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```[a-zA-Z]*\n?", "", txt)
+        txt = re.sub(r"\n?```$", "", txt).strip()
+    try:
+        return json.loads(txt)["translations"]
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if not m:
+            raise ValueError(f"返回内容不是 JSON: {txt[:120]}")
+        return json.loads(m.group(0))["translations"]
+
+
+def make_translator(model=None, base_url=None, api_key=None, provider=None):
     from openai import OpenAI
 
-    api_key = api_key or _load_api_key()
-    if not api_key:
-        raise RuntimeError(
-            "翻译需要 DeepSeek API key：先运行 set_key.cmd 保存到 .deepseek.key，"
-            "或设置环境变量 DEEPSEEK_API_KEY；不翻译可以取消勾选“翻译成中文”。"
-        )
-    # 默认走 DeepSeek（改回其他 OpenAI 兼容服务时设 OPENAI_BASE_URL / TRANS_MODEL 即可）
-    base_url = base_url or os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com"
-    model = model or os.getenv("TRANS_MODEL") or "deepseek-chat"
+    provider = (provider or os.getenv("TRANS_PROVIDER") or "deepseek").strip().lower()
+    if provider not in TRANS_PROVIDERS:
+        raise RuntimeError(f"不支持的翻译引擎: {provider}（可选 {' / '.join(TRANS_PROVIDERS)}）")
 
-    client = OpenAI(api_key=api_key, base_url=base_url, timeout=120)
+    if provider == "local":
+        # 本地/局域网推理服务（LM Studio、vLLM、Ollama 等 OpenAI 兼容接口），不需要 API key
+        cfg = load_settings()
+        base_url = normalize_api_base(
+            base_url or os.getenv("LOCAL_TRANS_URL") or cfg.get("local_url") or DEFAULT_LOCAL_URL
+        )
+        model = (
+            model
+            or os.getenv("LOCAL_TRANS_MODEL")
+            or cfg.get("local_model")
+            or _pick_local_model(base_url)
+        )
+        if not model:
+            raise TranslationFatalError(
+                f"连不上本地模型服务 {base_url}：请确认服务已启动，或到界面里改一下地址"
+            )
+        api_key = api_key or "local"
+        label = "本地模型"
+    else:
+        api_key = api_key or _load_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "翻译需要 DeepSeek API key：先运行 set_key.cmd 保存到 .deepseek.key，"
+                "或设置环境变量 DEEPSEEK_API_KEY；也可以在界面里改用本地模型，或取消勾选“翻译成中文”。"
+            )
+        # 默认走 DeepSeek（改回其他 OpenAI 兼容服务时设 OPENAI_BASE_URL / TRANS_MODEL 即可）
+        base_url = base_url or os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com"
+        model = model or os.getenv("TRANS_MODEL") or "deepseek-chat"
+        label = "DeepSeek"
+
+    client = OpenAI(api_key=api_key, base_url=base_url, timeout=300 if provider == "local" else 120)
     system = (
         "你是专业字幕翻译。把用户给出的 JSON 数组中每条字幕逐条翻译成自然、口语化的简体中文。"
         "必须保持条数和顺序完全一致，不要合并、拆分或增删条目，不要加解释。"
         '只返回 JSON 对象：{"translations": ["...", ...]}'
     )
 
+    # 部分本地模型不支持 json_object，退而求其次用 json_schema，再不行就纯文本里抠 JSON
+    response_format = {"type": "json_object"}
+    json_schema_fmt = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "translations",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"translations": {"type": "array", "items": {"type": "string"}}},
+                "required": ["translations"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
     def _is_fatal_api_err(exc) -> str:
         status = getattr(exc, "status_code", None)
         msg = str(exc)
         low = msg.lower()
+        name = type(exc).__name__
+        if provider == "local" and (name in ("APIConnectionError", "ConnectError") or "connection" in low):
+            return f"连不上本地模型服务 {base_url}，请确认本地推理软件已启动 ({msg})"
         if status == 402 or "insufficient balance" in low or "402" in low and "balance" in low:
-            return f"DeepSeek 账户余额不足，请充值后重试 ({msg})"
-        if status in (401, 403) or "invalid_api_key" in low or "authentication" in low:
-            return f"DeepSeek API Key 无效或无权限，请检查 .deepseek.key ({msg})"
+            return f"{label} 账户余额不足，请充值后重试 ({msg})"
+        if provider == "deepseek" and (status in (401, 403) or "invalid_api_key" in low or "authentication" in low):
+            return f"{label} API Key 无效或无权限，请检查 .deepseek.key ({msg})"
         return ""
 
     def _is_transient_api_err(exc) -> bool:
@@ -308,31 +425,39 @@ def make_translator(model=None, base_url=None, api_key=None):
         return name in ("RateLimitError", "APITimeoutError", "APIConnectionError", "InternalServerError")
 
     def translate_batch(batch):
-        # 按当前批次字数动态限制输出上限，避免个别异常句触发模型无限复读烧满 8192 token
+        nonlocal response_format
+        # 按当前批次字数动态限制输出上限，避免个别异常句触发模型无限复读烧满 token 上限
         est_chars = sum(len(x) for x in batch)
-        max_tokens = min(4096, max(256, int(est_chars * 2.5 + len(batch) * 14 + 128)))
+        cap = 8192 if provider == "local" else 4096  # 本地模型带思考段落，给宽一点
+        max_tokens = min(cap, max(256, int(est_chars * 2.5 + len(batch) * 14 + 128)))
         last_err = None
         for attempt in range(3):
             try:
+                kw = {"response_format": response_format} if response_format else {}
                 resp = client.chat.completions.create(
                     model=model,
                     temperature=0.2,
                     max_tokens=max_tokens,
-                    response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": system},
                         {"role": "user", "content": json.dumps(batch, ensure_ascii=False)},
                     ],
+                    **kw,
                 )
                 choice = resp.choices[0]
                 content = choice.message.content or ""
                 if choice.finish_reason == "length":
                     raise ValueError(f"输出达到 max_tokens({max_tokens}) 上限被截断")
-                arr = json.loads(content)["translations"]
+                arr = _extract_translations(content)
                 if len(arr) != len(batch):
                     raise ValueError(f"条数不匹配: {len(arr)} != {len(batch)}")
                 return [str(x).strip() for x in arr]
             except Exception as e:
+                low = f"{e} {getattr(e, 'body', '')}".lower()
+                if response_format and "response_format" in low:
+                    # 当前服务不支持这种 JSON 约束，自动换下一种
+                    response_format = json_schema_fmt if response_format.get("type") == "json_object" else None
+                    continue
                 fatal = _is_fatal_api_err(e)
                 if fatal:
                     raise TranslationFatalError(fatal) from e
@@ -386,8 +511,20 @@ def make_translator(model=None, base_url=None, api_key=None):
                 uniq_texts.append(t)
 
         batch_size = max(1, int(os.getenv("TRANS_BATCH_SIZE", "50")))
-        workers = max(1, int(os.getenv("TRANS_CONCURRENCY", "5")))
-        chunks = [uniq_texts[i:i + batch_size] for i in range(0, len(uniq_texts), batch_size)]
+        # 本地服务通常一次只跑一个请求，并发只会排队等，默认串行
+        default_workers = "1" if provider == "local" else "5"
+        workers = max(1, int(os.getenv("TRANS_CONCURRENCY", default_workers)))
+        # 本地模型上下文有限，按字数再切一刀，避免一条请求塞太满拖慢整体
+        max_chars = int(os.getenv("TRANS_MAX_CHARS", "3000")) if provider == "local" else 0
+        chunks, cur, cur_chars = [], [], 0
+        for t in uniq_texts:
+            if cur and (len(cur) >= batch_size or (max_chars and cur_chars + len(t) > max_chars)):
+                chunks.append(cur)
+                cur, cur_chars = [], 0
+            cur.append(t)
+            cur_chars += len(t)
+        if cur:
+            chunks.append(cur)
         results = [None] * len(chunks)
         total_uniq = len(uniq_texts)
         done_uniq = 0
@@ -574,6 +711,9 @@ def process_video(
     progress=None,
     cancel=None,
     whisper_model=None,
+    trans_provider=None,
+    trans_model=None,
+    trans_url=None,
 ):
     """识别视频音轨生成字幕；非中文且 translate=True 时再生成 .zh.srt。
 
@@ -648,7 +788,7 @@ def process_video(
 
         if not src_lang.startswith("zh") and translate and items:
             emit("translate", 0, "翻译成中文...", lines=lines, lang=src_lang)
-            translate_fn = make_translator()
+            translate_fn = make_translator(model=trans_model, base_url=trans_url, provider=trans_provider)
             zh = translate_fn(
                 [t for _, _, t in items],
                 on_pct=lambda p: emit("translate", p, "翻译成中文...", lang=src_lang),
@@ -685,6 +825,10 @@ def main():
     ap.add_argument("--compute-type", default=None, help="cpu 默认 int8，cuda 默认 float16")
     ap.add_argument("--lang", default=None, help="强制语言（如 en/ja/zh），默认自动检测")
     ap.add_argument("--no-translate", action="store_true", help="即使不是中文也不翻译")
+    ap.add_argument("--translator", default=None, choices=["deepseek", "local"],
+                    help="翻译引擎: deepseek（云端）或 local（本地推理服务），默认用环境变量 TRANS_PROVIDER 或 deepseek")
+    ap.add_argument("--trans-model", default=None, help="覆盖翻译模型名（本地默认自动挑选已加载的模型）")
+    ap.add_argument("--trans-url", default=None, help="覆盖翻译服务地址，本地默认 http://127.0.0.1:1234/v1")
     ap.add_argument("--keep-wav", action="store_true", help="保留抽出的 wav 音频")
     ap.add_argument("--no-recursive", action="store_true", help="输入为文件夹时，不遍历子文件夹")
     ap.add_argument("--skip-existing", action="store_true", help="已有同名 .srt 时跳过")
@@ -728,6 +872,9 @@ def main():
                     vad_filter=args.vad,
                     progress=on_progress,
                     whisper_model=whisper,
+                    trans_provider=args.translator,
+                    trans_model=args.trans_model,
+                    trans_url=args.trans_url,
                 )
                 ok += 1
                 for f in res["files"]:
@@ -754,6 +901,9 @@ def main():
             keep_wav=args.keep_wav,
             vad_filter=args.vad,
             progress=on_progress,
+            trans_provider=args.translator,
+            trans_model=args.trans_model,
+            trans_url=args.trans_url,
         )
     except RuntimeError as e:
         sys.exit(str(e))

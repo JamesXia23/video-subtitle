@@ -69,6 +69,7 @@ def _run_job(video, opts):
             device=opts.get("device") or "auto",
             lang=opts.get("lang") or None,
             translate=bool(opts.get("translate", True)),
+            trans_provider=opts.get("translator") or None,
             progress=_progress_single,
             cancel=_cancel,
         )
@@ -86,6 +87,7 @@ def _run_batch(folder, videos, opts):
     lang = opts.get("lang") or None
     translate = bool(opts.get("translate", True))
     skip_existing = bool(opts.get("skip_existing", True))
+    translator = opts.get("translator") or None
     outdir = Path(opts["outdir"]).expanduser().resolve() if opts.get("outdir") else None
     total = len(videos)
 
@@ -181,6 +183,7 @@ def _run_batch(folder, videos, opts):
                 progress=on_item_progress,
                 cancel=_cancel,
                 whisper_model=whisper,
+                trans_provider=translator,
             )
             ok += 1
             done_count += 1
@@ -398,6 +401,65 @@ def api_status():
     return jsonify(_get_job())
 
 
+@app.get("/api/translators")
+def api_translators():
+    """检查两个翻译引擎当前是否可用，供界面提示。"""
+    probe = video2srt.probe_local_service()
+    return jsonify({
+        "deepseek": {"available": bool(video2srt._load_api_key())},
+        "local": {
+            "available": bool(probe.get("ok")),
+            "model": probe.get("model", ""),
+            "url": probe.get("url", ""),
+            "models": probe.get("models", []),
+            "error": probe.get("error", ""),
+        },
+    })
+
+
+@app.get("/api/local-model")
+def api_local_model_get():
+    """读当前保存的本地模型地址和模型名，并顺便探一下通不通。"""
+    cfg = video2srt.load_settings()
+    url = video2srt.normalize_api_base(
+        os.getenv("LOCAL_TRANS_URL") or cfg.get("local_url") or video2srt.DEFAULT_LOCAL_URL
+    )
+    probe = video2srt.probe_local_service(url, cfg.get("local_model") or None)
+    return jsonify({
+        "url": url,
+        "model": cfg.get("local_model") or probe.get("model", ""),
+        "saved_model": cfg.get("local_model") or "",
+        "ok": bool(probe.get("ok")),
+        "models": probe.get("models", []),
+        "error": probe.get("error", ""),
+        "from_env": bool(os.getenv("LOCAL_TRANS_URL")),
+    })
+
+
+@app.post("/api/local-model")
+def api_local_model_post():
+    """保存本地模型地址/模型名，并立刻测试连通性。"""
+    data = request.get_json(silent=True) or {}
+    url = video2srt.normalize_api_base(data.get("url") or "")
+    model = (data.get("model") or "").strip()
+    if not url:
+        return jsonify({"ok": False, "error": "请填写地址，例如 http://127.0.0.1:1234/v1"}), 400
+    probe = video2srt.probe_local_service(url, model or None)
+    if not probe.get("ok"):
+        # 连不上也先把地址存下来，方便稍后服务起来直接用
+        video2srt.save_settings(local_url=url, local_model=model)
+        return jsonify({
+            "ok": False, "saved": True, "url": url, "model": model,
+            "models": [], "error": probe.get("error", "连接失败"),
+        })
+    saved_model = model or probe.get("model", "")
+    video2srt.save_settings(local_url=url, local_model=saved_model)
+    return jsonify({
+        "ok": True, "saved": True, "url": url, "model": saved_model,
+        "models": probe.get("models", []), "error": "",
+    })
+
+
 @app.get("/api/download")
 def api_download():
     path = request.args.get("path", "")
@@ -514,6 +576,26 @@ label.opt{display:flex;gap:6px;align-items:center;color:var(--mut)}
         </select>
       </label>
       <label class="opt"><input type="checkbox" id="translate" checked> 非中文时翻译成中文</label>
+      <label class="opt">翻译引擎
+        <select id="translator">
+          <option value="deepseek" selected>DeepSeek（云端）</option>
+          <option value="local">本地模型</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <span class="hint" id="transHint"></span>
+    </div>
+    <div class="row" id="localRow" style="display:none">
+      <label class="opt">本地模型地址
+        <input type="text" id="localUrl" placeholder="http://127.0.0.1:1234/v1" style="max-width:280px">
+      </label>
+      <label class="opt">模型
+        <input type="text" id="localModel" list="localModelList" placeholder="留空自动选择" style="max-width:220px">
+        <datalist id="localModelList"></datalist>
+      </label>
+      <button type="button" id="btnSaveLocal">测试并保存</button>
+      <span class="hint" id="localHint"></span>
     </div>
     <div class="row">
       <button class="primary" id="btnStart" disabled>开始生成</button>
@@ -655,6 +737,55 @@ $("dirInput").onkeydown = e => { if (e.key === "Enter") $("btnGo").click(); };
 $("drive").onchange = () => loadDir($("drive").value);
 loadDir("");
 
+let TRANS_INFO = {deepseek:{available:true}, local:{available:false, model:""}};
+function fillModelOptions(models){
+  $("localModelList").innerHTML = (models || []).map(m => '<option value="' + m + '"></option>').join("");
+}
+async function refreshTransHint(){
+  try {
+    const r = await fetch("/api/translators");
+    TRANS_INFO = await r.json();
+  } catch(e) {}
+  const v = $("translator").value;
+  $("localRow").style.display = v === "local" ? "flex" : "none";
+  const el = $("transHint");
+  if (v !== "local") {
+    el.textContent = TRANS_INFO.deepseek.available ? "" : "未检测到 DeepSeek API Key，请先运行 set_key.cmd，或改用本地模型";
+  } else {
+    el.textContent = TRANS_INFO.local.available
+      ? "本地模型已就绪：" + TRANS_INFO.local.model + " @ " + TRANS_INFO.local.url
+      : "本地模型服务连不上（检查下面的地址，或确认服务已启动）";
+  }
+}
+async function loadLocalConfig(){
+  try {
+    const r = await fetch("/api/local-model");
+    const d = await r.json();
+    $("localUrl").value = d.url || "";
+    $("localModel").value = d.saved_model || "";
+    fillModelOptions(d.models);
+    $("localHint").textContent = d.ok ? ("已连通，可用模型 " + (d.models || []).length + " 个") : ("未连通：" + (d.error || ""));
+  } catch(e) {}
+}
+$("btnSaveLocal").onclick = async () => {
+  $("localHint").textContent = "测试中...";
+  try {
+    const r = await fetch("/api/local-model", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({url: $("localUrl").value.trim(), model: $("localModel").value.trim()})});
+    const d = await r.json();
+    if (d.url) $("localUrl").value = d.url;
+    if (d.model) $("localModel").value = d.model;
+    fillModelOptions(d.models);
+    $("localHint").textContent = d.ok ? ("已保存并连通：" + d.model) : ("已保存，但连不上：" + (d.error || ""));
+  } catch(e) {
+    $("localHint").textContent = "保存失败：" + e;
+  }
+  refreshTransHint();
+};
+$("translator").onchange = refreshTransHint;
+loadLocalConfig();
+refreshTransHint();
+
 $("btnStart").onclick = async () => {
   if (!selected) return;
   const body = {
@@ -662,6 +793,7 @@ $("btnStart").onclick = async () => {
     model: $("model").value,
     lang: $("lang").value || null,
     translate: $("translate").checked,
+    translator: $("translator").value,
     recursive: $("recursive").checked,
     skip_existing: $("skipExisting").checked,
   };

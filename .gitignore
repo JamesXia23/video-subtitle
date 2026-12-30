@@ -10,5 +10,8 @@ models/
 .deepseek.key
 *.key
 
+# 本机设置（本地模型地址等）
+settings.json
+
 # 日志与临时文件
 *.log

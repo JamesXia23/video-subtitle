@@ -111,6 +111,21 @@ python -m venv .venv
 
 如果暂时不翻译，运行时取消勾选“翻译成中文”或命令行加 `--no-translate`，不需要 key。
 
+### 改用本地模型翻译（可选）
+
+本机跑着 OpenAI 兼容的本地推理服务（如 LM Studio，默认地址 `http://127.0.0.1:1234/v1`）时，
+可以不花 DeepSeek 的钱、直接用本地模型翻译：
+
+- **Web 界面**：页面中部“翻译引擎”下拉框选「本地模型」，下方会出现「本地模型地址」和「模型」两个输入框，
+  填好点「测试并保存」即可（地址写 `http://192.168.1.20:1234/v1` 这种局域网机器也行，不写 `/v1` 会自动补上）。
+  保存后会写进项目目录的 `settings.json`（已在 `.gitignore` 里，不会提交），下次打开自动带出来。
+- **命令行**：加 `--translator local`，或者设环境变量 `TRANS_PROVIDER=local` 长期生效。
+
+地址的取值顺序是：命令行 `--trans-url` → 环境变量 `LOCAL_TRANS_URL` → `settings.json` 的 `local_url`
+→ 默认 `http://127.0.0.1:1234/v1`；模型名同理（`--trans-model` → `LOCAL_TRANS_MODEL` → `settings.json` 的
+`local_model`，都没填就自动挑服务里第一个可用的对话模型）。
+注意本地模型第一次调用会等几十秒加载进显存，翻译速度约每秒 3 条字幕左右。
+
 ---
 
 ## 三、使用方法
@@ -163,6 +178,9 @@ python -m venv .venv
 | `--compute-type` | 计算精度，GPU 默认 `float16`，CPU 默认 `int8` |
 | `--lang` | 强制语言代码如 `en`、`ja`、`zh`，默认自动检测 |
 | `--no-translate` | 非中文也不翻译 |
+| `--translator` | 翻译引擎：`deepseek`（默认）/`local`（本地模型） |
+| `--trans-model` | 覆盖翻译模型名（本地留空则自动选择） |
+| `--trans-url` | 覆盖翻译服务地址 |
 | `--keep-wav` | 保留抽出的 wav 音频 |
 | `--no-recursive` | 输入是文件夹时只处理当前层 |
 | `--skip-existing` | 已有同名 `.srt` 时跳过 |
@@ -188,6 +206,9 @@ python -m venv .venv
 | `OPENAI_API_KEY` | — | 上面没配时的备选 key |
 | `OPENAI_BASE_URL` | `https://api.deepseek.com` | 换成其他 OpenAI 兼容接口时设置 |
 | `TRANS_MODEL` | `deepseek-chat` | 翻译模型名 |
+| `TRANS_PROVIDER` | `deepseek` | 翻译引擎：`deepseek` 云端 / `local` 本地模型 |
+| `LOCAL_TRANS_URL` | `http://127.0.0.1:1234/v1` | 本地推理服务地址 |
+| `LOCAL_TRANS_MODEL` | 自动选择 | 本地模型名，留空则自动挑已加载的对话模型 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 下载 Whisper 模型用的镜像，可改为官方 `https://huggingface.co` |
 | `HF_HUB_DISABLE_XET` | `1` | 禁用 xet 分块下载（本机会卡住），一般不用改 |
 
@@ -205,6 +226,7 @@ video-subtitle/
 ├── requirements.txt     依赖
 ├── models/              模型目录（不提交 git）
 ├── .deepseek.key        本地 API key 文件（不提交 git）
+├── settings.json        本机设置：本地模型地址与模型名（不提交 git）
 └── .venv/               虚拟环境（不提交 git）
 ```
 
